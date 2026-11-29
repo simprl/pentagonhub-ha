@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -189,7 +190,7 @@ async def async_execute_command(
                 result["modbus_activation"] = activation
                 restart_required = activation == "restart_required"
             await client.complete_command(installation_token, command_id, result)
-            if restart_required:
+            if restart_required and payload.get("restart_managed_by_core") is not True:
                 hass.async_create_task(
                     hass.services.async_call(
                         "homeassistant",
@@ -210,6 +211,18 @@ async def async_execute_command(
                 Path(hass.config.path()),
                 payload,
             )
+            await client.complete_command(installation_token, command_id, result)
+            return
+
+        if command_type == "ha.dev_dependencies.activate":
+            _require_dev_installation(entry)
+            from .dev_dependencies import async_activate_dev_dependencies
+
+            try:
+                async with asyncio.timeout(90):
+                    result = await async_activate_dev_dependencies(hass, payload.get("activation"))
+            except TimeoutError as err:
+                raise ValueError("Dev dependency activation timed out") from err
             await client.complete_command(installation_token, command_id, result)
             return
 
