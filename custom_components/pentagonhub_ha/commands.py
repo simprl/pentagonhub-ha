@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 from typing import Any
 import zipfile
 
@@ -37,6 +38,7 @@ from .context_redaction import (
     sanitize_context_json as _sanitize_context_json,
     sanitize_secret_json as _sanitize_secret_json,
 )
+from .entry_mode import resolve_installation_mode
 from .json_values import jsonify as _jsonify
 from .managed_configuration import (
     delete_managed_file as _delete_managed_file,
@@ -46,6 +48,7 @@ from .managed_configuration import (
     write_projected_managed_file as _write_projected_managed_file,
     write_managed_file as _write_managed_file,
 )
+from .release_preview import plan_release, require_matching_preview
 
 _LOGGER = logging.getLogger(__name__)
 _SANDBOX_PLATFORMS = [
@@ -274,7 +277,33 @@ async def async_execute_command(
             await client.complete_command(installation_token, command_id, result)
             return
 
-        if command_type == "ha.release.apply":
+        if command_type == "ha.release.preview":
+            if resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live":
+                raise ValueError("Release preview requires a Live installation")
+            temporary = await hass.async_add_executor_job(TemporaryDirectory)
+            try:
+                download_path = Path(temporary.name) / "release.zip"
+                await client.download_artifact_to_path(
+                    installation_token, _required_string(payload, "artifact_download_url"), download_path,
+                )
+                result = await hass.async_add_executor_job(
+                    _preview_release_artifact, Path(hass.config.path()), payload, download_path,
+                )
+            finally:
+                await hass.async_add_executor_job(temporary.cleanup)
+            await client.complete_command(installation_token, command_id, result)
+            return
+
+        if command_type in ("ha.release.apply", "ha.release.apply_previewed"):
+            if (
+                command_type == "ha.release.apply_previewed"
+                and resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live"
+            ):
+                raise ValueError("Previewed release deploy requires a Live installation")
+            expected_preview = (
+                _required_string(payload, "preview_fingerprint")
+                if command_type == "ha.release.apply_previewed" else None
+            )
             download_path = _tmp_dir(Path(hass.config.path())) / f"release-{command_id}.zip"
             await client.download_artifact_to_path(
                 installation_token,
@@ -287,6 +316,7 @@ async def async_execute_command(
                 command_id,
                 payload,
                 download_path,
+                expected_preview,
             )
             await client.complete_command(installation_token, command_id, result)
             return
@@ -627,11 +657,28 @@ def _read_modbus_context_manifest_artifact(
     return manifest
 
 
+def _preview_release_artifact(config_dir: Path, payload: dict[str, Any], artifact_path: Path) -> dict[str, Any]:
+    artifact = _read_release_artifact(artifact_path, payload)
+    return _plan_release_artifact(config_dir, payload, artifact["manifest_files"], _read_release_state(config_dir))
+
+
+def _plan_release_artifact(config_dir: Path, payload: dict[str, Any], next_files: dict, state: dict) -> dict:
+    return plan_release(
+        config_dir,
+        _state_string(state, "current_release"),
+        {path: meta for path, meta in _state_files(state).items() if _is_managed_path(path)},
+        next_files,
+        _required_string(payload, "artifact_sha256"),
+        (path for path, _ in _iter_managed_files(config_dir)),
+    )
+
+
 def _apply_release_artifact(
     config_dir: Path,
     command_id: str,
     payload: dict[str, Any],
     artifact_path: Path,
+    expected_preview: str | None = None,
 ) -> dict[str, Any]:
     release_artifact = _read_release_artifact(artifact_path, payload)
     manifest_raw = release_artifact["manifest_raw"]
@@ -642,7 +689,13 @@ def _apply_release_artifact(
 
     state = _read_release_state(config_dir)
     previous_files = _state_files(state)
-    drift_before, drift_paths = _detect_release_drift(config_dir, previous_files, manifest_files)
+    if expected_preview is not None:
+        preview = _plan_release_artifact(config_dir, payload, manifest_files, state)
+        require_matching_preview(expected_preview, preview)
+        drift_before = preview["drift"]
+        drift_paths = [row["path"] for row in preview["files"] if row["live_edit"]]
+    else:
+        drift_before, drift_paths = _detect_release_drift(config_dir, previous_files, manifest_files)
     force = payload.get("force") is True
     adopt_matching_drift = payload.get("adopt_matching_drift") is True
     if drift_before != "clean" and not force:
@@ -662,10 +715,17 @@ def _apply_release_artifact(
         sorted(next_release_files | set(deleted_paths)),
     )
 
+    if expected_preview is not None:
+        require_matching_preview(expected_preview, _plan_release_artifact(
+            config_dir, payload, manifest_files, _read_release_state(config_dir),
+        ))
+
     changed_files: list[str] = []
     for relative_path, content, next_hash in planned_files:
         target_path = config_dir / relative_path
         previous_hash = _managed_file_hash_for_write(relative_path, target_path)
+        if expected_preview is not None and previous_hash == next_hash:
+            continue
         target_path.parent.mkdir(parents=True, exist_ok=True)
         _write_managed_file(config_dir, relative_path, content)
         if previous_hash != next_hash:
