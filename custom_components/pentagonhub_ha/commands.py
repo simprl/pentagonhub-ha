@@ -41,13 +41,21 @@ from .context_redaction import (
 from .entry_mode import resolve_installation_mode
 from .json_values import jsonify as _jsonify
 from .managed_configuration import (
+    canonical_managed_configuration,
     delete_managed_file as _delete_managed_file,
     managed_file_bytes as _managed_file_bytes,
     managed_file_hash as _managed_file_hash,
     managed_file_hash_for_write as _managed_file_hash_for_write,
+    materialize_managed_configuration,
     write_projected_managed_file as _write_projected_managed_file,
     write_managed_file as _write_managed_file,
 )
+from .managed_paths import is_managed_path as _is_managed_path, iter_managed_files as _iter_managed_files, safe_config_path
+from .release_activation_journal import (
+    RUNTIME_PATH, SOURCE_INDEX_PATH, SOURCE_PATH, STATE_PATH,
+    PreparedActivationFiles, prepare_activation_files, read_optional,
+)
+from .release_activation_plan import parse_activation_plan
 from .release_preview import plan_release, require_matching_preview
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,34 +71,6 @@ _SANDBOX_PLATFORMS = [
     Platform.MEDIA_PLAYER,
     Platform.ALARM_CONTROL_PANEL,
 ]
-
-_ALLOWED_EXACT = {
-    "configuration.yaml",
-    "automations.yaml",
-    "scripts.yaml",
-    "scenes.yaml",
-}
-_ALLOWED_DIRS = (
-    "packages/",
-    "includes/",
-    "lovelace/",
-    "themes/",
-    "www/managed/",
-)
-_DENIED_EXACT = {
-    "secrets.yaml",
-    ".uuid",
-    ".ha_version",
-    "home-assistant.log",
-}
-_DENIED_DIRS = (
-    ".storage/",
-    ".cloud/",
-    "deps/",
-    "tts/",
-    ".pentagonhub_ha/",
-)
-
 
 @dataclass(slots=True)
 class ExportResult:
@@ -124,6 +104,9 @@ async def async_execute_command(
         return
 
     try:
+        if command_type in ("ha.release.apply_activation", "ha.release.rollback_activation", "ha.release.recover_activation"):
+            await _execute_activation_mutation(hass, entry, client, installation_token, command_id, command_type, payload)
+            return
         await client.send_command_progress(
             installation_token,
             command_id,
@@ -277,18 +260,28 @@ async def async_execute_command(
             await client.complete_command(installation_token, command_id, result)
             return
 
-        if command_type == "ha.release.preview":
+        if command_type in ("ha.release.preview", "ha.release.preview_activation"):
             if resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live":
                 raise ValueError("Release preview requires a Live installation")
+            if command_type == "ha.release.preview_activation" and payload.get("target_installation_id") != entry.data.get(CONF_INSTALLATION_ID):
+                raise ValueError("Activation preview requires the paired Live target")
             temporary = await hass.async_add_executor_job(TemporaryDirectory)
             try:
                 download_path = Path(temporary.name) / "release.zip"
                 await client.download_artifact_to_path(
                     installation_token, _required_string(payload, "artifact_download_url"), download_path,
                 )
-                result = await hass.async_add_executor_job(
-                    _preview_release_artifact, Path(hass.config.path()), payload, download_path,
-                )
+                if command_type == "ha.release.preview_activation":
+                    from .release_activation_runtime import activation_readiness
+
+                    result = await hass.async_add_executor_job(
+                        _preview_activation_command, Path(hass.config.path()), payload, download_path,
+                    )
+                    result["activation"]["readiness_error"] = activation_readiness(hass, result["activation"]["plan"])
+                else:
+                    result = await hass.async_add_executor_job(
+                        _preview_release_artifact, Path(hass.config.path()), payload, download_path,
+                    )
             finally:
                 await hass.async_add_executor_job(temporary.cleanup)
             await client.complete_command(installation_token, command_id, result)
@@ -478,6 +471,65 @@ async def async_execute_command(
         )
 
 
+async def _execute_activation_mutation(hass, entry, client, token, command_id, command_type, payload):
+    from .api import PentagonHubApiError
+    from .release_activation_runtime import async_record_unstarted, async_run_activation, async_run_recovery
+
+    target_id = _required_string(payload, "target_installation_id")
+    if (target_id != entry.data.get(CONF_INSTALLATION_ID)
+            or resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live"):
+        raise ValueError("Activation requires the paired Live target")
+    root = Path(hass.config.path())
+    recovering = command_type == "ha.release.recover_activation"
+    operation_id = _required_string(payload, "operation_id") if recovering else command_id
+    phases = {"preflight": 10, "apply_files": 20, "validate_yaml": 35, "reload_input_number": 40,
+              "reload_input_select": 45, "reload_input_boolean": 50, "initialize_helpers": 60,
+              "reload_template": 70, "reload_automation": 80, "postflight": 90,
+              "restore_files": 20, "validate_restored_yaml": 35}
+
+    async def progress(phase):
+        try:
+            await client.send_command_progress(token, command_id, {
+                "progress": phases[phase], "message": phase, "data_json": {"phase": phase},
+            })
+        except PentagonHubApiError:
+            # Command delivery is not transactional with HA. A dropped progress report must not replay a write.
+            _LOGGER.warning("Could not report PentagonHub activation progress: %s", phase)
+
+    try:
+        if recovering:
+            await async_run_recovery(hass, root, operation_id, target_id, command_id, progress=progress)
+        else:
+            temporary = await hass.async_add_executor_job(TemporaryDirectory)
+            try:
+                path = Path(temporary.name) / "release.zip"
+                await client.download_artifact_to_path(token, _required_string(payload, "artifact_download_url"), path)
+                prepared = await hass.async_add_executor_job(_prepare_activation_command, root, command_id, target_id, payload, path)
+                await async_run_activation(hass, prepared, progress=progress, initialize=command_type != "ha.release.rollback_activation")
+            finally:
+                await hass.async_add_executor_job(temporary.cleanup)
+    except Exception as error:
+        _LOGGER.warning("PentagonHub Live activation command stopped (%s)", type(error).__name__)
+        await async_record_unstarted(hass, root, operation_id, target_id, command_id, recovery=recovering,
+                                     error="HA could not start the reviewed activation command; see the HA log")
+    # The coordinator delivers the durable report even when the transport failed.
+
+
+def _preview_activation_command(config_dir, payload, artifact_path):
+    from .release_activation_runtime import read_verified_baseline
+
+    baseline = read_verified_baseline(config_dir, _required_string(payload, "target_installation_id"))
+    return _preview_activation_release(config_dir, payload, artifact_path, reload_baseline=baseline)
+
+
+def _prepare_activation_command(config_dir, command_id, target_id, payload, artifact_path):
+    from .release_activation_runtime import read_verified_baseline
+
+    return _prepare_activation_release(config_dir, command_id, target_id, payload, artifact_path,
+                                       _required_string(payload, "preview_fingerprint"),
+                                       reload_baseline=read_verified_baseline(config_dir, target_id))
+
+
 def _export_managed_files(config_dir: Path, command_id: str, payload: dict[str, Any]) -> ExportResult:
     artifact_path = _tmp_dir(config_dir) / f"export-{command_id}.zip"
     files = list(_iter_managed_files(config_dir))
@@ -660,6 +712,92 @@ def _read_modbus_context_manifest_artifact(
 def _preview_release_artifact(config_dir: Path, payload: dict[str, Any], artifact_path: Path) -> dict[str, Any]:
     artifact = _read_release_artifact(artifact_path, payload)
     return _plan_release_artifact(config_dir, payload, artifact["manifest_files"], _read_release_state(config_dir))
+
+
+def _preview_activation_release(
+    config_dir: Path, payload: dict, artifact_path: Path, *, reload_baseline: dict[str, str] | None = None,
+) -> dict:
+    artifact = _read_release_artifact(artifact_path, payload, activation_only=True)
+    report, _state, _state_raw = _observe_activation_preview(config_dir, artifact, reload_baseline)
+    return report
+
+
+def _observe_activation_preview(config_dir: Path, artifact: dict, reload_baseline: dict[str, str] | None,
+                                preserved_reload_inputs: dict[str, str] | None = None):
+    for name in (SOURCE_PATH, RUNTIME_PATH):
+        safe_config_path(config_dir, name)
+    index = read_optional(safe_config_path(config_dir, SOURCE_INDEX_PATH))
+    if index is not None and _parse_manifest_raw(index):
+        raise ValueError("Activation does not apply to projected Dev configuration")
+    raw_state = read_optional(safe_config_path(config_dir, STATE_PATH))
+    state = _parse_manifest_raw(raw_state) if raw_state is not None else {}
+    report = plan_release(
+        config_dir, _state_string(state, "current_release"), _state_files(state),
+        artifact["manifest_files"], artifact["artifact_sha256"],
+        (path for path, _ in _iter_managed_files(config_dir)), activation=True, reload_baseline=reload_baseline,
+        preserved_reload_inputs=preserved_reload_inputs,
+    )
+    report["activation"]["plan"] = artifact["activation"]
+    return report, state, raw_state
+
+
+def _prepare_activation_release(
+    config_dir: Path, operation_id: str, target_id: str, payload: dict, artifact_path: Path,
+    expected_preview: str, *, reload_baseline: dict[str, str] | None = None,
+) -> PreparedActivationFiles:
+    artifact = _read_release_artifact(artifact_path, payload, activation_only=True)
+    preserved_reload_inputs = {}
+    report, state, raw_state = _observe_activation_preview(config_dir, artifact, reload_baseline, preserved_reload_inputs)
+    require_matching_preview(expected_preview, report)
+    if report["activation"]["blocking_drift_count"]:
+        raise ValueError("Activation blocked by detected drift outside the release write set")
+    if report["drift"] != "clean" and payload.get("force") is not True:
+        if not (report["drift"] == "matching_target" and payload.get("adopt_matching_drift") is True):
+            raise ValueError("Activation release has Live file drift")
+
+    originals: dict[str, bytes | None] = {}
+    writes: dict[str, bytes | None] = {}
+    expected: dict[str, str | None] = {}
+    guard_contents = {name: read_optional(safe_config_path(config_dir, name)) for name in (RUNTIME_PATH, SOURCE_INDEX_PATH)}
+    guards = {name: hashlib.sha256(raw).hexdigest() if raw is not None else None for name, raw in guard_contents.items()}
+    index_raw = guard_contents[SOURCE_INDEX_PATH]
+    if index_raw is not None and _parse_manifest_raw(index_raw):
+        raise ValueError("Activation does not apply to projected Dev configuration")
+    candidate = {name: (content, digest) for name, content, digest in artifact["planned_files"]}
+    for name in sorted(set(candidate) | set(_state_files(state))):
+        path = safe_config_path(config_dir, name)
+        content, target_hash = candidate.get(name, (None, None))
+        expected[name] = target_hash
+        if _managed_file_hash(name, path) == target_hash:
+            continue
+        originals[name] = read_optional(path)
+        if name == "configuration.yaml":
+            source = read_optional(safe_config_path(config_dir, SOURCE_PATH))
+            if guard_contents[RUNTIME_PATH] is not None or (content is None and source is not None):
+                originals[SOURCE_PATH] = source
+                writes[SOURCE_PATH] = content
+            if content is None:
+                content = materialize_managed_configuration(config_dir, b"") or None
+                if content is not None:
+                    expected[name] = hashlib.sha256(canonical_managed_configuration(content)).hexdigest()
+            else:
+                content = materialize_managed_configuration(config_dir, content)
+        writes[name] = content
+
+    originals[STATE_PATH] = raw_state
+    writes[STATE_PATH] = json.dumps({
+        "schema_version": 1, "current_release": _safe_release_dir_name(artifact["version"]),
+        "previous_release": _state_string(state, "current_release"), "release_id": payload.get("release_id"),
+        "artifact_sha256": artifact["artifact_sha256"], "manifest_sha256": artifact["manifest_sha256"],
+        "applied_at": _utc_now_iso(), "last_backup_id": f"activation-{operation_id}", "files": artifact["manifest_files"],
+    }, sort_keys=True).encode()
+    return prepare_activation_files(
+        config_dir, operation_id, target_id, artifact["artifact_sha256"], expected_preview,
+        originals, writes, expected, guards,
+        lambda: _observe_activation_preview(config_dir, artifact, reload_baseline)[0],
+        artifact["activation"],
+        preserved_reload_inputs,
+    )
 
 
 def _plan_release_artifact(config_dir: Path, payload: dict[str, Any], next_files: dict, state: dict) -> dict:
@@ -1186,24 +1324,6 @@ def _artifact_result_metadata(path: Path) -> dict[str, Any]:
     }
 
 
-def _iter_managed_files(config_dir: Path):
-    for relative_path in sorted(_ALLOWED_EXACT):
-        absolute_path = config_dir / relative_path
-        if absolute_path.exists() and absolute_path.is_file() and not absolute_path.is_symlink():
-            yield relative_path, absolute_path
-
-    for prefix in _ALLOWED_DIRS:
-        directory = config_dir / prefix
-        if not directory.exists() or not directory.is_dir() or directory.is_symlink():
-            continue
-        for absolute_path in sorted(directory.rglob("*")):
-            if not absolute_path.is_file() or absolute_path.is_symlink():
-                continue
-            relative_path = absolute_path.relative_to(config_dir).as_posix()
-            if _is_managed_path(relative_path):
-                yield relative_path, absolute_path
-
-
 def _write_backup(config_dir: Path, backup_path: Path, relative_paths: list[str]) -> None:
     backup_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(backup_path, "w", compression=zipfile.ZIP_DEFLATED) as backup:
@@ -1231,8 +1351,10 @@ def _parse_manifest_raw(raw: bytes) -> dict[str, Any]:
     return parsed
 
 
-def _read_release_artifact(artifact_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+def _read_release_artifact(artifact_path: Path, payload: dict[str, Any], *, activation_only: bool = False) -> dict[str, Any]:
     expected_sha256 = payload.get("artifact_sha256")
+    if activation_only and (not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256)):
+        raise ValueError("Activation artifact hash is required")
     if isinstance(expected_sha256, str) and expected_sha256 and _sha256_file(artifact_path) != expected_sha256:
         raise ValueError("Artifact hash mismatch")
 
@@ -1247,8 +1369,13 @@ def _read_release_artifact(artifact_path: Path, payload: dict[str, Any]) -> dict
         ):
             raise ValueError("Release manifest hash mismatch")
         manifest = _parse_manifest_raw(manifest_raw)
-        if manifest.get("schema_version") != 1 or manifest.get("artifact_type") != "release":
+        if manifest.get("artifact_type") != "release":
             raise ValueError("Release artifact manifest is invalid")
+        activation = parse_activation_plan(manifest)
+        if activation_only and activation is None:
+            raise ValueError("Activation release plan is required")
+        if not activation_only and activation is not None:
+            raise ValueError("Release activation is not enabled")
         version = _required_string(manifest, "version")
         payload_version = payload.get("release_version")
         if isinstance(payload_version, str) and payload_version and payload_version != version:
@@ -1260,6 +1387,15 @@ def _read_release_artifact(artifact_path: Path, payload: dict[str, Any]) -> dict
                 raise ValueError("Release project mismatch")
 
         manifest_files = _manifest_files(manifest)
+        if activation_only:
+            paths = archive.namelist()
+            if (
+                set(manifest["files"]) != set(manifest_files)
+                or any(name.lower().startswith("config/") for name in manifest_files)
+                or len(set(paths)) != len(paths)
+                or set(paths) != {"manifest.json", *(f"files/{name}" for name in manifest_files)}
+            ):
+                raise ValueError("Activation release contains unexpected paths")
         planned_files: list[tuple[str, bytes, str]] = []
         for relative_path, file_meta in sorted(manifest_files.items()):
             if not _is_managed_path(relative_path):
@@ -1283,6 +1419,8 @@ def _read_release_artifact(artifact_path: Path, payload: dict[str, Any]) -> dict
         "manifest_files": manifest_files,
         "planned_files": planned_files,
         "version": version,
+        "activation": activation,
+        "artifact_sha256": expected_sha256,
     }
 
 
@@ -1422,22 +1560,6 @@ def _normalize_delta_path(path: str) -> str:
     if not _is_managed_path(normalized):
         raise ValueError(f"Delta path is not managed: {normalized}")
     return normalized
-
-
-def _is_managed_path(path: str) -> bool:
-    normalized = path.replace("\\", "/").lstrip("/").lower()
-    if normalized.startswith("config/"):
-        normalized = normalized.removeprefix("config/")
-    if normalized in _DENIED_EXACT:
-        return False
-    if any(normalized.startswith(prefix) for prefix in _DENIED_DIRS):
-        return False
-    filename = normalized.rsplit("/", 1)[-1]
-    if filename == "home-assistant.log" or filename.startswith("home-assistant.log."):
-        return False
-    if filename.endswith(".db") or ".db-" in filename:
-        return False
-    return normalized in _ALLOWED_EXACT or any(normalized.startswith(prefix) for prefix in _ALLOWED_DIRS)
 
 
 async def _async_reload_lovelace(hass: HomeAssistant) -> str:

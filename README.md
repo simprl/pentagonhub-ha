@@ -46,6 +46,15 @@ https://center.pentagonhub.com/api
 For development or managed installs, provide the Core API URL assigned by
 PentagonHub Center or Worker.
 
+## Live Release Activation
+
+PentagonHub HA 0.7.0 adds support for releases with an explicit activation
+plan. On a compatible Core, preview the plan before applying it. The plan can
+reload supported Home Assistant domains, initialize newly created helpers
+without resetting existing values, and verify the resulting entity states.
+If the files were applied but activation failed, Center can request recovery
+from the managed-file backup. This backup is not a full Home Assistant backup.
+
 ## Current MVP Surface
 
 Implemented now:
