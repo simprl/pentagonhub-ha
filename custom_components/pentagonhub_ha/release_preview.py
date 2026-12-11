@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .managed_configuration import managed_file_hash
+from .managed_paths import is_managed_path, safe_config_path
 
 _ACTIONS = ("add", "update", "delete", "unchanged", "preserve")
 _REPORT_BYTES = 64 * 1024
@@ -19,17 +20,25 @@ def plan_release(
     next_files: dict,
     artifact_hash: str,
     current_paths,
+    *,
+    activation: bool = False,
+    reload_baseline: dict[str, str] | None = None,
+    preserved_reload_inputs: dict[str, str] | None = None,
 ) -> dict:
     """Describe candidate changes and bind them to the observed config."""
-    paths = sorted(set(previous_files) | set(next_files) | set(current_paths))
+    baseline_paths = set(reload_baseline or {}) if activation else set()
+    paths = sorted(set(previous_files) | set(next_files) | set(current_paths) | baseline_paths)
     observed = []
     rows = []
     conflict_count = 0
     has_matching_drift = False
+    blocking_drift = []
     counts = dict.fromkeys(_ACTIONS, 0)
 
     for path in paths:
-        current_hash = managed_file_hash(path, _safe_path(config_dir, path))
+        if activation and not is_managed_path(path):
+            raise ValueError(f"Activation path is not managed: {path}")
+        current_hash = managed_file_hash(path, safe_config_path(config_dir, path))
         past_hash = previous_files.get(path, {}).get("sha256")
         next_hash = next_files.get(path, {}).get("sha256")
         observed.append((path, past_hash, current_hash, next_hash))
@@ -39,6 +48,15 @@ def plan_release(
             action = "delete" if current_hash is not None else "unchanged"
         else:
             action = "preserve"
+
+        if preserved_reload_inputs is not None and action == "preserve" and current_hash and may_affect_reload(path):
+            preserved_reload_inputs[path] = current_hash
+
+        if (
+            activation and reload_baseline is not None and action == "preserve"
+            and may_affect_reload(path) and reload_baseline.get(path) != current_hash
+        ):
+            blocking_drift.append(path)
 
         if path in previous_files:
             live_edit = past_hash != current_hash
@@ -56,9 +74,11 @@ def plan_release(
         drift = "conflicting" if current_release is not None or previous_files else "initial_unmanaged"
     elif has_matching_drift:
         drift = "matching_target"
-    fingerprint = sha256(json.dumps(
-        [current_release, artifact_hash, observed], ensure_ascii=True, separators=(",", ":"),
-    ).encode()).hexdigest()
+    binding = [current_release, artifact_hash, observed]
+    if activation:
+        baseline = sorted(reload_baseline.items()) if reload_baseline is not None else None
+        binding.append(["activation-v1", baseline, blocking_drift])
+    fingerprint = sha256(json.dumps(binding, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
     rows.sort(key=lambda row: (not row["conflict"], _ACTIONS.index(row["action"]), row["path"]))
     visible = []
@@ -68,7 +88,7 @@ def plan_release(
         if budget < 0:
             break
         visible.append(row)
-    return {
+    report = {
         "fingerprint": fingerprint,
         "current_release": current_release,
         "drift": drift,
@@ -77,6 +97,13 @@ def plan_release(
         "conflict_count": conflict_count,
         "truncated": len(visible) != len(rows),
     }
+    if activation:
+        report["activation"] = {
+            "blocking_drift": blocking_drift[:20],
+            "blocking_drift_count": len(blocking_drift),
+            "reload_baseline_available": reload_baseline is not None,
+        }
+    return report
 
 
 def require_matching_preview(expected: str, actual: dict) -> None:
@@ -84,14 +111,6 @@ def require_matching_preview(expected: str, actual: dict) -> None:
         raise ValueError("Live configuration changed since preview. Run Preview Deploy again.")
 
 
-def _safe_path(config_dir: Path, relative: str) -> Path:
-    parts = relative.split("/")
-    if any(p in ("", ".", "..") or "\\" in p or ":" in p or "\0" in p for p in parts):
-        raise ValueError("Invalid managed path in release preview")
-    current = config_dir
-    for index, part in enumerate(parts):
-        current = current / part
-        final = index == len(parts) - 1
-        if current.is_symlink() or (current.exists() and not (current.is_file() if final else current.is_dir())):
-            raise ValueError(f"Managed path is linked or blocked: {relative}")
-    return current
+def may_affect_reload(path: str) -> bool:
+    # A managed YAML file can be referenced by an include regardless of its name.
+    return path.lower().endswith((".yaml", ".yml"))
