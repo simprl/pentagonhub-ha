@@ -261,6 +261,8 @@ async def async_execute_command(
             return
 
         if command_type in ("ha.release.preview", "ha.release.preview_activation"):
+            from .backup_preflight import async_read_backup_preflight
+
             if resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live":
                 raise ValueError("Release preview requires a Live installation")
             if command_type == "ha.release.preview_activation" and payload.get("target_installation_id") != entry.data.get(CONF_INSTALLATION_ID):
@@ -284,6 +286,7 @@ async def async_execute_command(
                     )
             finally:
                 await hass.async_add_executor_job(temporary.cleanup)
+            result["backup"] = await async_read_backup_preflight(hass)
             await client.complete_command(installation_token, command_id, result)
             return
 
