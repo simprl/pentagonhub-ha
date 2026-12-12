@@ -220,6 +220,32 @@ async def async_execute_command(
             await client.complete_command(installation_token, command_id, result)
             return
 
+        if command_type == "ha.dev_runtime.execute":
+            _require_dev_installation(entry)
+            from .dev_services import async_execute_dev_runtime
+
+            try:
+                result = await async_execute_dev_runtime(hass, payload)
+            except Exception as error:
+                _LOGGER.exception("Dev HA runtime operation %s failed", command_id)
+                await client.fail_command(
+                    installation_token, command_id, f"Dev HA could not execute the operation ({type(error).__name__}).",
+                    error_code="dev_runtime_execution_failed",
+                )
+                return
+            error = None
+            if result.get("result") == "invalid":
+                error = "Home Assistant configuration is invalid."
+            elif result.get("matched") is False:
+                error = "Timed out waiting for the Dev state assertions."
+            elif result.get("loaded") is False:
+                error = result["error"]
+            if error:
+                await client.fail_command(installation_token, command_id, error, error_code="dev_runtime_check_failed", result_json=result)
+            else:
+                await client.complete_command(installation_token, command_id, result)
+            return
+
         if command_type == "ha.dev_state.read":
             _require_dev_installation(entry)
             from .dev_services import async_read_dev_state
