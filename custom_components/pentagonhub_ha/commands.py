@@ -287,6 +287,27 @@ async def async_execute_command(
             await client.complete_command(installation_token, command_id, result)
             return
 
+        if command_type == "ha.release.register_baseline":
+            if (
+                resolve_installation_mode(entry.data.get(CONF_INSTALLATION_MODE), BUILD_PROFILE) != "live"
+                or payload.get("target_installation_id") != entry.data.get(CONF_INSTALLATION_ID)
+            ):
+                raise ValueError("Baseline registration requires the paired Live target")
+            temporary = await hass.async_add_executor_job(TemporaryDirectory)
+            try:
+                download_path = Path(temporary.name) / "baseline.zip"
+                await client.download_artifact_to_path(
+                    installation_token, _required_string(payload, "artifact_download_url"), download_path,
+                )
+                result = await hass.async_add_executor_job(
+                    _register_release_baseline, Path(hass.config.path()), payload, download_path,
+                    _required_string(payload, "preview_fingerprint"),
+                )
+            finally:
+                await hass.async_add_executor_job(temporary.cleanup)
+            await client.complete_command(installation_token, command_id, result)
+            return
+
         if command_type in ("ha.release.apply", "ha.release.apply_previewed"):
             if (
                 command_type == "ha.release.apply_previewed"
@@ -809,6 +830,42 @@ def _plan_release_artifact(config_dir: Path, payload: dict[str, Any], next_files
         _required_string(payload, "artifact_sha256"),
         (path for path, _ in _iter_managed_files(config_dir)),
     )
+
+
+def _register_release_baseline(config_dir: Path, payload: dict, artifact_path: Path, fingerprint: str) -> dict:
+    """Register the first release without ever writing or deleting managed files."""
+    artifact = _read_release_artifact(artifact_path, payload)
+    files = artifact["manifest_files"]
+    if not files or artifact["manifest"].get("source_type") != "live_capture":
+        raise ValueError("Baseline requires a non-empty Live capture release")
+
+    def check_live() -> None:
+        if _release_state_path(config_dir).exists():
+            raise ValueError("A baseline may only be registered as the first release")
+        report = _plan_release_artifact(config_dir, payload, files, {})
+        require_matching_preview(fingerprint, report)
+        if report["counts"]["unchanged"] != len(files) or report["drift"] != "clean":
+            raise ValueError("Selected baseline files must exactly match Live")
+
+    check_live()
+    version = artifact["version"]
+    storage = _release_storage_dir(config_dir, version)
+    storage.mkdir(parents=True, exist_ok=True)
+    (storage / "release.zip").write_bytes(artifact_path.read_bytes())
+    (storage / "manifest.json").write_bytes(artifact["manifest_raw"])
+    check_live()
+    _write_release_state(config_dir, {
+        "schema_version": 1, "current_release": version, "previous_release": None,
+        "release_id": payload.get("release_id"), "artifact_sha256": artifact["artifact_sha256"],
+        "manifest_sha256": artifact["manifest_sha256"], "applied_at": _utc_now_iso(),
+        "last_backup_id": None, "files": files,
+    })
+    return {
+        "release_id": payload.get("release_id"), "version": version,
+        "current_release": version, "previous_release": None, "backup_id": None,
+        "applied_files": len(files), "changed_files": [], "deleted_files": [],
+        "drift_before": "clean", "drift_after": "clean", "baseline_registered": True,
+    }
 
 
 def _apply_release_artifact(
